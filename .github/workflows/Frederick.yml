@@ -424,7 +424,7 @@ jobs:
             build/assets/manifest.txt
           compression-level: 6
           if-no-files-found: warn
-￼Enterron["SDAT_FILE"])
+Enteron(["SDAT_FILE"])
               out_dir = Path("build/assets/music")
               data = sdat_path.read_bytes()
               markers = {b"STRM": ".strm", b"SWAV": ".swav", b"SSEQ": ".sseq", b"SBNK": ".sbnk", b"RIFF": ".wav"}
