@@ -1,0 +1,433 @@
+yml_content = """name: RF3 Decomp, Disassemble & Asset Extractor
+
+on:
+  workflow_dispatch:
+    inputs:
+      gdrive_file_id:
+        description: "Google Drive File ID del ZIP de RF3"
+        required: true
+        default: "1lKXC3xC_eZTio_vIvck2uztdpyUjwygA"
+        type: string
+      extract_assets:
+        description: "Extraer música, sprites y texturas de la ROM"
+        required: true
+        default: true
+        type: boolean
+      audio_format:
+        description: "Formato de salida para música (ogg ocupa menos, wav es sin pérdida)"
+        required: true
+        default: "ogg"
+        type: choice
+        options:
+          - ogg
+          - wav
+
+jobs:
+  init-decomp-and-assets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies, gdown & Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \\
+            build-essential git curl unzip python3-pip pkg-config libssl-dev \\
+            cmake ninja-build ffmpeg libmpg123-dev libvorbis-dev libopus-dev
+          pip3 install --break-system-packages gdown ndspy pillow numpy
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      - name: Cache Cargo & ds-decomp
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/dsd
+            ~/.cargo/registry
+          key: dsd-vgmstream-${{ runner.os }}
+
+      - name: Install ds-decomp (dsd) & vgmstream-cli
+        run: |
+          if ! command -v dsd >/dev/null 2>&1; then
+            git clone --depth 1 https://github.com/AetiasHax/ds-decomp.git /tmp/ds-decomp
+            cargo install --path /tmp/ds-decomp/cli
+          fi
+
+          # vgmstream-cli permite extraer todas las pistas de sound_data.sdat a WAV/OGG
+          if [ "${{ inputs.extract_assets }}" = "true" ] && ! command -v vgmstream-cli >/dev/null 2>&1; then
+            git clone --depth 1 https://github.com/vgmstream/vgmstream.git /tmp/vgmstream
+            cmake -B /tmp/vgmstream/build -S /tmp/vgmstream -G Ninja \\
+              -DBUILD_CLI=ON -DBUILD_FB2K=OFF -DBUILD_WINAMP=OFF -DBUILD_XMPLAY=OFF -DBUILD_AUDACIOUS=OFF
+            cmake --build /tmp/vgmstream/build --target vgmstream-cli
+            sudo cp /tmp/vgmstream/build/cli/vgmstream-cli /usr/local/bin/
+          fi
+
+      - name: Download ZIP from Google Drive
+        run: |
+          mkdir -p rom/unzipped
+          gdown "${{ inputs.gdrive_file_id }}" -O rom/rf3.zip
+          ls -lh rom/rf3.zip
+
+      - name: Unzip ROM
+        run: |
+          unzip -o rom/rf3.zip -d rom/unzipped
+yml_content = """name: RF3 Decomp, Disassemble & Asset Extractor
+
+on:
+  workflow_dispatch:
+    inputs:
+      gdrive_file_id:
+        description: "Google Drive File ID del ZIP de RF3"
+        required: true
+        default: "1lKXC3xC_eZTio_vIvck2uztdpyUjwygA"
+        type: string
+      extract_assets:
+        description: "Extraer música, sprites y texturas de la ROM"
+        required: true
+        default: true
+        type: boolean
+      audio_format:
+        description: "Formato de salida para música (ogg ocupa menos, wav es sin pérdida)"
+        required: true
+        default: "ogg"
+        type: choice
+        options:
+          - ogg
+          - wav
+
+jobs:
+  init-decomp-and-assets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies, gdown & Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \\
+            build-essential git curl unzip python3-pip pkg-config libssl-dev \\
+            cmake ninja-build ffmpeg libmpg123-dev libvorbis-dev libopus-dev
+          pip3 install --break-system-packages gdown ndspy pillow numpy
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      - name: Cache Cargo & ds-decomp
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/dsd
+            ~/.cargo/registry
+          key: dsd-vgmstream-${{ runner.os }}
+
+      - name: Install ds-decomp (dsd) & vgmstream-cli
+        run: |
+          if ! command -v dsd >/dev/null 2>&1; then
+            git clone --depth 1 https://github.com/AetiasHax/ds-decomp.git /tmp/ds-decomp
+            cargo install --path /tmp/ds-decomp/cli
+          fi
+
+          # vgmstream-cli permite extraer todas las pistas de sound_data.sdat a WAV/OGG
+          if [ "${{ inputs.extract_assets }}" = "true" ] && ! command -v vgmstream-cli >/dev/null 2>&1; then
+            git clone --depth 1 https://github.com/vgmstream/vgmstream.git /tmp/vgmstream
+            cmake -B /tmp/vgmstream/build -S /tmp/vgmstream -G Ninja \\
+              -DBUILD_CLI=ON -DBUILD_FB2K=OFF -DBUILD_WINAMP=OFF -DBUILD_XMPLAY=OFF -DBUILD_AUDACIOUS=OFF
+            cmake --build /tmp/vgmstream/build --target vgmstream-cli
+            sudo cp /tmp/vgmstream/build/cli/vgmstream-cli /usr/local/bin/
+          fi
+
+      - name: Download ZIP from Google Drive
+        run: |
+          mkdir -p rom/unzipped
+          gdown "${{ inputs.gdrive_file_id }}" -O rom/rf3.zip
+          ls -lh rom/rf3.zip
+
+      - name: Unzip ROM
+        run: |
+          unzip -o rom/rf3.zip -d rom/unzipped
+          NDS_FILE=$(find rom/unzipped -type f -iname "*.nds" | head -n 1)
+          if [ -z "$NDS_FILE" ]; then
+            echo "Error: No se encontró ningún archivo .nds dentro del ZIP."
+            ls -laR rom/unzipped
+            exit 1
+          fi
+          mv "$NDS_FILE" rom/rf3.nds
+          ls -lh rom/rf3.nds
+
+      - name: Extract ROM, initialize dsd config, and disassemble
+        run: |
+          mkdir -p build/extract build/config build/delinks build/asm
+          dsd rom extract --rom rom/rf3.nds --output-path build/extract
+          dsd init \\
+            --rom-config build/extract/config.yaml \\
+            --output-path build/config \\
+            --build-path build/delinks \\
+            --allow-unknown-function-calls
+
+          find build/config -name "config.yaml" | while read -r cfg; do
+            rel_dir=$(dirname "${cfg#build/config/}")
+            mkdir -p "build/asm/$rel_dir"
+            dsd dis --config-path "$cfg" --asm-path "build/asm/$rel_dir"
+          done
+
+      - name: Extract Music (SDAT -> WAV/OGG)
+        if: inputs.extract_assets == true
+        run: |
+          mkdir -p build/assets/music
+          SDAT_FILE=$(find build/extract -type f -iname "*.sdat" | head -n 1)
+
+          if [ -z "$SDAT_FILE" ]; then
+            echo "No se encontró archivo .sdat en build/extract"
+            exit 0
+          fi
+
+          echo "Extrayendo audio desde: $SDAT_FILE"
+          # -S 0 extrae todas las sub-canciones/secuencias del SDAT
+          vgmstream-cli -S 0 -o "build/assets/music/track_?03s_?n.wav" "$SDAT_FILE" || true
+
+          if [ "${{ inputs.audio_format }}" = "ogg" ]; then
+            for wav in build/assets/music/*.wav; do
+              [ -e "$wav" ] || continue
+              ffmpeg -y -loglevel error -i "$wav" -c:a libvorbis -q:a 5 "${wav%.wav}.ogg"
+              rm -f "$wav"
+            done
+          fi
+
+          ls -lh build/assets/music | head -n 30
+
+      - name: Extract Sprites, Textures & Raw Data Files
+        if: inputs.extract_assets == true
+        run: |
+          mkdir -p build/assets/sprites_png build/assets/textures_png build/assets/raw_files
+
+          # Copiar el árbol de archivos extraído de la ROM (carpeta data/files)
+          if [ -d "build/extract/files" ]; then
+            cp -r build/extract/files/* build/assets/raw_files/
+          fi
+
+          # Script Python para descomprimir LZ77/NARC y renderizar gráficos estándar NDS (NCGR+NCLR / NSBTX)
+          python3 - << 'EOF'
+          import os, glob, struct
+          from pathlib import Path
+          import ndspy.rom, ndspy.narc, ndspy.lz10, ndspy.graphics2D, ndspy.btx0
+          from PIL import Image
+
+          rom = ndspy.rom.NintendoDSRom.fromFile("rom/rf3.nds")
+          out_raw = Path("build/assets/raw_files")
+          out_spr = Path("build/assets/sprites_png")
+          out_tex = Path("build/assets/textures_png")
+
+          # 1. Desempaquetar contenedores NARC (.narc / .arc) y descomprimir archivos LZ10
+          for root, _, files in os.walk(out_raw):
+              for fname in files:
+                  fpath = Path(root) / fname
+                  try:
+                      data = fpath.read_bytes()
+                      # Intentar descompresión LZ10 si empieza con byte mágico 0x10
+                      if len(data) > 4 and data[0] == 0x10:
+                          try:
+                              dec = ndspy.lz10.decompress(data)
+                              dec_path = fpath.with_suffix(fpath.suffix + ".dec")
+                              dec_path.write_bytes(dec)
+                              data = dec
+                          except Exception:
+                              pass
+                      # Si es un archivo NARC (magia "NARC")
+                      if data[:4] == b"NARC":
+                          narc = ndspy.narc.NARC(data)
+                          narc_dir = fpath.parent / (fpath.stem + "_narc")
+                          narc_dir.mkdir(exist_ok=True)
+                          for idx, subdata in enumerate(narc.files):
+                              ext = ".bin"
+                              if len(subdata) >= 4 and subdata[:4].isalpha():
+                                  ext = "." + subdata[:4].decode("ascii", errors="ignore").lower()[::-1]
+                              (narc_dir / f"{idx:04d}{ext}").write_bytes(subdata)
+                  except Exception:
+                      pass
+
+          # 2. Exportar texturas 3D desde NSBTX / BTX0
+          tex_count = 0
+          for path in out_raw.rglob("*"):
+              if not path.is_file():
+                  continue
+              try:
+                  data = path.read_bytes()
+                  if data[:4] == b"BTX0":
+                      btx = ndspy.btx0.BTX0(data)
+                      for t_idx, tex in enumerate(btx.textures):
+                          for p_idx, pal in enumerate(btx.palettes):
+                              try:
+                                  img = tex.render(pal)
+                                  img.save(out_tex / f"{path.stem}_t{t_idx}_p{p_idx}.png")
+                                  tex_count += 1
+                                  break
+                              except Exception:
+                                  continue
+              except Exception:
+                  pass
+
+          # 3. Emparejar NCGR + NCLR en la misma carpeta para renderizar tiles/sprites 2D a PNG
+          spr_count = 0
+          for folder in {p.parent for p in out_raw.rglob("*") if p.is_file()}:
+              ncgrs = []
+              nclrs = []
+              for f in folder.iterdir():
+                  if not f.is_file():
+                      continue
+                  head = f.read_bytes()[:4]
+                  if head == b"RGCN":
+                      ncgrs.append(f)
+                  elif head == b"RLCN":
+                      nclrs.append(f)
+              if ncgrs and nclrs:
+                  try:
+                      pal = ndspy.graphics2D.NCLR(nclrs[0].read_bytes())
+                      for gfile in ncgrs:
+                          ncgr = ndspy.graphics2D.NCGR(gfile.read_bytes())
+                          img = ncgr.render(pal, 0)
+                          img.save(out_spr / f"{folder.name}_{gfile.stem}.png")
+                          spr_count += 1
+                  except Exception:
+                      pass
+
+          print(f"Texturas 3D exportadas: {tex_count} | Hojas 2D exportadas: {spr_count}")
+          EOF
+
+          # Generar inventario completo de archivos extraídos para revisar qué formatos usa RF3
+          find build/assets -type f | sort > build/assets/manifest.txt
+          wc -l build/assets/manifest.txt
+
+      - name: Remove ROM & ZIP before packaging
+        if: always()
+        run: rm -rf rom build/extract
+
+      - name: Upload decomp config & disassembly artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf3-decomp-init
+          path: |
+            build/config/
+            build/delinks/
+            build/asm/
+          compression-level: 6
+          if-no-files-found: error
+
+      - name: Upload extracted music, sprites & textures
+        if: inputs.extract_assets == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf3-assets-${{ inputs.audio_format }}
+          path: |
+            build/assets/music/
+            build/assets/sprites_png/
+            build/assets/textures_png/
+            build/assets/manifest.txt
+          compression-level: 6
+          if-no-files-found: warn
+"""
+
+with open("rf3-decomp-extract-assets.yml", "w", encoding="utf-8") as f:
+    f.write(yml_content)
+
+print("Generated rf3-decomp-extract-assets.yml successfully.")
+
+￼Enter    NDS_FILE=$(find rom/unzipped -type f -iname "*.nds" | head -n 1)
+          if [ -z "$NDS_FILE" ]; then
+            echo "Error: No se encontró ningún archivo .nds dentro del ZIP."
+            ls -laR rom/unzipped
+            exit 1
+          fi
+          mv "$NDS_FILE" rom/rf3.nds
+          ls -lh rom/rf3.nds
+
+      - name: Extract ROM, initialize dsd config, and disassemble
+        run: |
+          mkdir -p build/extract build/config build/delinks build/asm
+          dsd rom extract --rom rom/rf3.nds --output-path build/extract
+          dsd init \\
+            --rom-config build/extract/config.yaml \\
+            --output-path build/config \\
+            --build-path build/delinks \\
+            --allow-unknown-function-calls
+
+          find build/config -name "config.yaml" | while read -r cfg; do
+            rel_dir=$(dirname "${cfg#build/config/}")
+            mkdir -p "build/asm/$rel_dir"
+            dsd dis --config-path "$cfg" --asm-path "build/asm/$rel_dir"
+          done
+
+      - name: Extract Music (SDAT -> WAV/OGG)
+        if: inputs.extract_assets == true
+        run: |
+          mkdir -p build/assets/music
+          SDAT_FILE=$(find build/extract -type f -iname "*.sdat" | head -n 1)
+
+          if [ -z "$SDAT_FILE" ]; then
+            echo "No se encontró archivo .sdat en build/extract"
+            exit 0
+          fi
+
+          echo "Extrayendo audio desde: $SDAT_FILE"
+          # -S 0 extrae todas las sub-canciones/secuencias del SDAT
+          vgmstream-cli -S 0 -o "build/assets/music/track_?03s_?n.wav" "$SDAT_FILE" || true
+
+          if [ "${{ inputs.audio_format }}" = "ogg" ]; then
+            for wav in build/assets/music/*.wav; do
+              [ -e "$wav" ] || continue
+              ffmpeg -y -loglevel error -i "$wav" -c:a libvorbis -q:a 5 "${wav%.wav}.ogg"
+              rm -f "$wav"
+            done
+          fi
+
+          ls -lh build/assets/music | head -n 30
+
+      - name: Extract Sprites, Textures & Raw Data Files
+        if: inputs.extract_assets == true
+        run: |
+          mkdir -p build/assets/sprites_png build/assets/textures_png build/assets/raw_files
+
+          # Copiar el árbol de archivos extraído de la ROM (carpeta data/files)
+          if [ -d "build/extract/files" ]; then
+            cp -r build/extract/files/* build/assets/raw_files/
+          fi
+
+          # Script Python para descomprimir LZ77/NARC y renderizar gráficos estándar NDS (NCGR+NCLR / NSBTX)
+          python3 - << 'EOF'
+          import os, glob, struct
+          from pathlib import Path
+          import ndspy.rom, ndspy.narc, ndspy.lz10, ndspy.graphics2D, ndspy.btx0
+          from PIL import Image
+
+          rom = ndspy.rom.NintendoDSRom.fromFile("rom/rf3.nds")
+          out_raw = Path("build/assets/raw_files")
+          out_spr = Path("build/assets/sprites_png")
+          out_tex = Path("build/assets/textures_png")
+
+          # 1. Desempaquetar contenedores NARC (.narc / .arc) y descomprimir archivos LZ10
+          for root, _, files in os.walk(out_raw):
+              for fname in files:
+                  fpath = Path(root) / fname
+                  try:
+                      data = fpath.read_bytes()
+                      # Intentar descompresión LZ10 si empieza con byte mágico 0x10
+                      if len(data) > 4 and data[0] == 0x10:
+                          try:
+                              dec = ndspy.lz10.decompress(data)
+                              dec_path = fpath.with_suffix(fpath.suffix + ".dec")
+                              dec_path.write_bytes(dec)
+                              data = dec
+                          except Exception:
+                              pass
+                      # Si es un archivo NARC (magia "NARC")
+                      if data[:4] == b"NARC":
+                          narc = ndspy.narc.NARC(data)
+                          narc_dir = fpath.parent / (fpath.stem + "_narc")
+                          narc_dir.mkdir(exist_ok=True)
+                          for idx, subdata in enumerate(narc.files):
