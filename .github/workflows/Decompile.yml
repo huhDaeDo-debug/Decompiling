@@ -1,0 +1,77 @@
+name: RF3 Decomp Init & Disassemble
+
+on:
+  workflow_dispatch:
+    inputs:
+      gdrive_file_id:
+        description: "Google Drive File ID del ZIP de RF3"
+        required: true
+        default: "1lKXC3xC_eZTio_vIvck2uztdpyUjwygA"
+        type: string
+
+jobs:
+  init-decomp:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies, gdown & Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git curl unzip python3-pip
+          pip3 install --break-system-packages gdown
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      - name: Install ds-decomp (dsd)
+        run: |
+          cargo install --git https://github.com/AetiasHax/ds-decomp.git dsd
+
+      - name: Download ZIP from Google Drive
+        run: |
+          mkdir -p rom/unzipped
+          gdown "${{ inputs.gdrive_file_id }}" -O rom/rf3.zip
+          ls -lh rom/rf3.zip
+
+      - name: Unzip ROM
+        run: |
+          unzip -o rom/rf3.zip -d rom/unzipped
+          NDS_FILE=$(find rom/unzipped -type f -iname "*.nds" | head -n 1)
+          if [ -z "$NDS_FILE" ]; then
+            echo "Error: No se encontró ningún archivo .nds dentro del ZIP."
+            ls -laR rom/unzipped
+            exit 1
+          fi
+          mv "$NDS_FILE" rom/rf3.nds
+          ls -lh rom/rf3.nds
+
+      - name: Extract, initialize dsd config, and disassemble
+        run: |
+          mkdir -p build/extract build/config build/delinks build/asm
+          dsd rom extract --rom rom/rf3.nds --output-path build/extract
+          dsd init \
+            --rom-config build/extract/config.yaml \
+            --output-path build/config \
+            --build-path build/delinks
+          dsd dis \
+            --config-path build/config/config.yaml \
+            --output-path build/asm
+
+      - name: Remove ROM & ZIP before packaging
+        if: always()
+        run: rm -rf rom build/extract
+
+      - name: Upload config and disassembly artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf3-decomp-init
+          path: |
+            build/config/
+            build/delinks/
+            build/asm/
+          compression-level: 6
+          if-no-files-found: error
