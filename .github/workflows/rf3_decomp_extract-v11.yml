@@ -1,0 +1,190 @@
+name: RF3 Decomp, Disassemble & Asset Extractor
+
+on:
+  workflow_dispatch:
+    inputs:
+      gdrive_file_id:
+        description: "Google Drive File ID del ZIP de RF3"
+        required: true
+        default: "1lKXC3xC_eZTio_vIvck2uztdpyUjwygA"
+        type: string
+      extract_assets:
+        description: "Extraer scripts, musica, sprites y texturas de la ROM"
+        required: true
+        default: true
+        type: boolean
+      audio_format:
+        description: "Formato de salida para musica (ogg ocupa menos, wav es sin perdida)"
+        required: true
+        default: "ogg"
+        type: choice
+        options:
+          - ogg
+          - wav
+
+jobs:
+  init-decomp-and-assets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies, gdown & Rust
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl unzip python3-pip pkg-config libssl-dev \
+            cmake ninja-build ffmpeg libmpg123-dev libvorbis-dev libopus-dev
+          pip3 install --break-system-packages gdown ndspy pillow numpy
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo & dsd
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/dsd
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: dsd-cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            dsd-cargo-${{ runner.os }}-
+
+      - name: Install ds-decomp (dsd) & vgmstream-cli
+        run: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v dsd >/dev/null 2>&1; then
+            rm -rf /tmp/ds-decomp
+            git clone --depth 1 https://github.com/AetiasHax/ds-decomp.git /tmp/ds-decomp
+            cargo install --path /tmp/ds-decomp/cli
+          fi
+          if [ "${{ inputs.extract_assets }}" = "true" ] && ! command -v vgmstream-cli >/dev/null 2>&1; then
+            rm -rf /tmp/vgmstream
+            git clone --depth 1 https://github.com/vgmstream/vgmstream.git /tmp/vgmstream
+            cmake -B /tmp/vgmstream/build -S /tmp/vgmstream -G Ninja \
+              -DBUILD_CLI=ON -DUSE_FFMPEG=OFF -DBUILD_FFMPEG=OFF -DBUILD_FB2K=OFF \
+              -DBUILD_WINAMP=OFF -DBUILD_XMPLAY=OFF -DBUILD_AUDACIOUS=OFF || true
+            cmake --build /tmp/vgmstream/build --target vgmstream-cli || true
+            if [ -f /tmp/vgmstream/build/cli/vgmstream-cli ]; then
+              sudo cp /tmp/vgmstream/build/cli/vgmstream-cli /usr/local/bin/
+            else
+              echo "Aviso: vgmstream-cli no compilo; se usara fallback en Python para el SDAT."
+            fi
+          fi
+
+      - name: Download ZIP from Google Drive
+        run: |
+          set -e
+          mkdir -p rom/unzipped
+          gdown "${{ inputs.gdrive_file_id }}" -O rom/rf3.zip
+          ls -lh rom/rf3.zip
+
+      - name: Unzip ROM
+        run: |
+          set -e
+          unzip -o rom/rf3.zip -d rom/unzipped
+          NDS_FILE=$(find rom/unzipped -type f -iname "*.nds" | head -n 1)
+          if [ -z "$NDS_FILE" ]; then
+            echo "Error: No se encontro ningun archivo .nds dentro del ZIP."
+            ls -laR rom/unzipped
+            exit 1
+          fi
+          mv "$NDS_FILE" rom/rf3.nds
+          ls -lh rom/rf3.nds
+
+      - name: Extract ROM, initialize dsd config, and disassemble
+        run: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          mkdir -p build/extract build/config build/delinks build/asm
+          dsd rom extract --rom rom/rf3.nds --output-path build/extract
+          dsd init \
+            --rom-config build/extract/config.yaml \
+            --output-path build/config \
+            --build-path build/delinks \
+            --allow-unknown-function-calls
+          while IFS= read -r cfg; do
+            rel_dir=$(dirname "${cfg#build/config/}")
+            mkdir -p "build/asm/$rel_dir"
+            dsd dis --config-path "$cfg" --asm-path "build/asm/$rel_dir"
+          done < <(find build/config -name "config.yaml")
+
+      - name: Extract Music (SDAT -> WAV/OGG)
+        if: ${{ inputs.extract_assets == true }}
+        run: |
+          set -e
+          mkdir -p build/assets/music
+          SDAT_FILE=$(find build/extract -type f -iname "*.sdat" | head -n 1)
+          if [ -z "$SDAT_FILE" ]; then
+            echo "No se encontro archivo .sdat en build/extract"
+            exit 0
+          fi
+          echo "Extrayendo audio desde: $SDAT_FILE"
+          if command -v vgmstream-cli >/dev/null 2>&1; then
+            vgmstream-cli -o "build/assets/music/track_%03s.wav" "$SDAT_FILE" || true
+          fi
+          WAV_COUNT=$(find build/assets/music -maxdepth 1 -type f -iname "*.wav" | wc -l)
+          if [ "$WAV_COUNT" -eq 0 ]; then
+            echo "Ejecutando fallback Python para extraer bloques internos del SDAT..."
+            python3 -c 'import base64, pathlib; pathlib.Path("/tmp/extract_sdat.py").write_bytes(base64.b64decode("aW1wb3J0IG9zCmltcG9ydCBzdHJ1Y3QKZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCgpzZGF0X2VudiA9IG9zLmVudmlyb24uZ2V0KCJTREFUX0ZJTEUiLCAiIikKc2RhdF9wYXRoID0gUGF0aChzZGF0X2VudikgaWYgc2RhdF9lbnYgZWxzZSBQYXRoKCJidWlsZC9leHRyYWN0L2ZpbGVzL3Jlcy9vYmovc291bmRfZGF0YS5zZGF0IikKY2FuZGlkYXRlcyA9IGxpc3QoUGF0aCgiYnVpbGQvZXh0cmFjdCIpLnJnbG9iKCIqLnNkYXQiKSkKaWYgY2FuZGlkYXRlczoKICAgIHNkYXRfcGF0aCA9IGNhbmRpZGF0ZXNbMF0KCm91dF9kaXIgPSBQYXRoKCJidWlsZC9hc3NldHMvbXVzaWMiKQpvdXRfZGlyLm1rZGlyKHBhcmVudHM9VHJ1ZSwgZXhpc3Rfb2s9VHJ1ZSkKaWYgc2RhdF9wYXRoLmV4aXN0cygpOgogICAgZGF0YSA9IHNkYXRfcGF0aC5yZWFkX2J5dGVzKCkKICAgIG1hcmtlcnMgPSB7CiAgICAgICAgYiJTVFJNIjogIi5zdHJtIiwKICAgICAgICBiIlNXQVYiOiAiLnN3YXYiLAogICAgICAgIGIiU1NFUSI6ICIuc3NlcSIsCiAgICAgICAgYiJTQk5LIjogIi5zYm5rIiwKICAgICAgICBiIlJJRkYiOiAiLndhdiIsCiAgICB9CiAgICBleHRyYWN0ZWQgPSAwCiAgICBmb3IgbWFnaWMsIGV4dCBpbiBtYXJrZXJzLml0ZW1zKCk6CiAgICAgICAgcG9zID0gMAogICAgICAgIGlkeCA9IDAKICAgICAgICB3aGlsZSBUcnVlOgogICAgICAgICAgICBmb3VuZCA9IGRhdGEuZmluZChtYWdpYywgcG9zKQogICAgICAgICAgICBpZiBmb3VuZCA9PSAtMToKICAgICAgICAgICAgICAgIGJyZWFrCiAgICAgICAgICAgIGNodW5rID0gZGF0YVtmb3VuZDpdCiAgICAgICAgICAgIHNpemUgPSBsZW4oY2h1bmspCiAgICAgICAgICAgIGlmIGxlbihjaHVuaykgPj0gMTI6CiAgICAgICAgICAgICAgICBoZHJfc2l6ZSA9IHN0cnVjdC51bnBhY2tfZnJvbSgiPEkiLCBjaHVuaywgOClbMF0KICAgICAgICAgICAgICAgIGlmIDE2IDw9IGhkcl9zaXplIDw9IGxlbihjaHVuayk6CiAgICAgICAgICAgICAgICAgICAgc2l6ZSA9IGhkcl9zaXplCiAgICAgICAgICAgIChvdXRfZGlyIC8gZiJzZGF0X3tleHRbMTpdfV97aWR4OjA0ZH17ZXh0fSIpLndyaXRlX2J5dGVzKGNodW5rWzpzaXplXSkKICAgICAgICAgICAgaWR4ICs9IDEKICAgICAgICAgICAgZXh0cmFjdGVkICs9IDEKICAgICAgICAgICAgcG9zID0gZm91bmQgKyBtYXgoNCwgc2l6ZSkKICAgIHByaW50KGYiQmxvcXVlcyBTREFUIGV4dHJhaWRvcyBwb3IgZmFsbGJhY2s6IHtleHRyYWN0ZWR9IikKZWxzZToKICAgIHByaW50KGYiTm8gZXhpc3RlIGVsIGFyY2hpdm8gU0RBVCBlbjoge3NkYXRfcGF0aH0iKQo="))'
+            SDAT_FILE="$SDAT_FILE" python3 /tmp/extract_sdat.py
+          fi
+          if [ "${{ inputs.audio_format }}" = "ogg" ]; then
+            shopt -s nullglob
+            for wav in build/assets/music/*.wav; do
+              ffmpeg -y -loglevel error -i "$wav" -c:a libvorbis -q:a 5 "${wav%.wav}.ogg"
+              rm -f "$wav"
+            done
+            shopt -u nullglob
+          fi
+          ls -lh build/assets/music | head -n 30
+
+      - name: Extract Textures, Sprites, Scripts & Raw Files
+        if: ${{ inputs.extract_assets == true }}
+        run: |
+          set -e
+          mkdir -p build/assets/textures_png build/assets/sprites_png build/assets/scripts/raw build/assets/scripts/decoded_text build/assets/raw_files
+          if [ -d "build/extract/files" ]; then
+            cp -r build/extract/files/. build/assets/raw_files/
+          fi
+          python3 -c 'import base64, pathlib; pathlib.Path("/tmp/extract_rf3.py").write_bytes(base64.b64decode("aW1wb3J0IG9zCmltcG9ydCByZQppbXBvcnQgc3RydWN0CmZyb20gcGF0aGxpYiBpbXBvcnQgUGF0aApmcm9tIFBJTCBpbXBvcnQgSW1hZ2UKaW1wb3J0IG5kc3B5LmJ0eDAKaW1wb3J0IG5kc3B5Lmx6MTAKaW1wb3J0IG5kc3B5Lm5hcmMKCm91dF9yYXcgPSBQYXRoKCJidWlsZC9hc3NldHMvcmF3X2ZpbGVzIikKb3V0X3RleCA9IFBhdGgoImJ1aWxkL2Fzc2V0cy90ZXh0dXJlc19wbmciKQpvdXRfc3ByID0gUGF0aCgiYnVpbGQvYXNzZXRzL3Nwcml0ZXNfcG5nIikKb3V0X3NjciA9IFBhdGgoImJ1aWxkL2Fzc2V0cy9zY3JpcHRzIikKCm91dF90ZXgubWtkaXIocGFyZW50cz1UcnVlLCBleGlzdF9vaz1UcnVlKQpvdXRfc3ByLm1rZGlyKHBhcmVudHM9VHJ1ZSwgZXhpc3Rfb2s9VHJ1ZSkKb3V0X3Njci5ta2RpcihwYXJlbnRzPVRydWUsIGV4aXN0X29rPVRydWUpCgppZiBub3Qgb3V0X3Jhdy5leGlzdHMoKToKICAgIHByaW50KCJObyBleGlzdGUgYnVpbGQvYXNzZXRzL3Jhd19maWxlcyIpCiAgICByYWlzZSBTeXN0ZW1FeGl0KDApCgojIDEuIERlc2NvbXByaW1pciBMWjEwIHkgZGVzZW1wYXF1ZXRhciBOQVJDCmZvciBmcGF0aCBpbiBsaXN0KG91dF9yYXcucmdsb2IoIioiKSk6CiAgICBpZiBub3QgZnBhdGguaXNfZmlsZSgpOgogICAgICAgIGNvbnRpbnVlCiAgICB0cnk6CiAgICAgICAgZGF0YSA9IGZwYXRoLnJlYWRfYnl0ZXMoKQogICAgICAgIGlmIGxlbihkYXRhKSA+IDQgYW5kIGRhdGFbMF0gPT0gMHgxMDoKICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgZGVjID0gbmRzcHkubHoxMC5kZWNvbXByZXNzKGRhdGEpCiAgICAgICAgICAgICAgICBmcGF0aC53aXRoX3N1ZmZpeChmcGF0aC5zdWZmaXggKyAiLmRlYyIpLndyaXRlX2J5dGVzKGRlYykKICAgICAgICAgICAgICAgIGRhdGEgPSBkZWMKICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgICAgIHBhc3MKICAgICAgICBpZiBkYXRhWzo0XSA9PSBiIk5BUkMiOgogICAgICAgICAgICBuYXJjID0gbmRzcHkubmFyYy5OQVJDKGRhdGEpCiAgICAgICAgICAgIG5hcmNfZGlyID0gZnBhdGgucGFyZW50IC8gZiJ7ZnBhdGguc3RlbX1fbmFyYyIKICAgICAgICAgICAgbmFyY19kaXIubWtkaXIoZXhpc3Rfb2s9VHJ1ZSkKICAgICAgICAgICAgZm9yIGlkeCwgc3ViZGF0YSBpbiBlbnVtZXJhdGUobmFyYy5maWxlcyk6CiAgICAgICAgICAgICAgICBleHQgPSAiLmJpbiIKICAgICAgICAgICAgICAgIGlmIGxlbihzdWJkYXRhKSA+PSA0IGFuZCBzdWJkYXRhWzo0XS5pc2FscGhhKCk6CiAgICAgICAgICAgICAgICAgICAgZXh0ID0gIi4iICsgc3ViZGF0YVs6NF0uZGVjb2RlKCJhc2NpaSIsIGVycm9ycz0iaWdub3JlIikubG93ZXIoKVs6Oi0xXQogICAgICAgICAgICAgICAgKG5hcmNfZGlyIC8gZiJ7aWR4OjA0ZH17ZXh0fSIpLndyaXRlX2J5dGVzKHN1YmRhdGEpCiAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgIHBhc3MKCiMgMi4gRXh0cmFlciB0ZXh0dXJhcyAzRCAoQlRYMCkgYSBQTkcKdGV4X2NvdW50ID0gMApmb3IgcGF0aCBpbiBvdXRfcmF3LnJnbG9iKCIqIik6CiAgICBpZiBub3QgcGF0aC5pc19maWxlKCk6CiAgICAgICAgY29udGludWUKICAgIHRyeToKICAgICAgICBkYXRhID0gcGF0aC5yZWFkX2J5dGVzKCkKICAgICAgICBpZiBkYXRhWzo0XSA9PSBiIkJUWDAiOgogICAgICAgICAgICBidHggPSBuZHNweS5idHgwLkJUWDAoZGF0YSkKICAgICAgICAgICAgdGV4dHVyZXMgPSBnZXRhdHRyKGJ0eCwgInRleHR1cmVzIiwgTm9uZSkgb3IgZ2V0YXR0cihnZXRhdHRyKGJ0eCwgInRleDAiLCBOb25lKSwgInRleHR1cmVzIiwgW10pCiAgICAgICAgICAgIHBhbGV0dGVzID0gZ2V0YXR0cihidHgsICJwYWxldHRlcyIsIE5vbmUpIG9yIGdldGF0dHIoZ2V0YXR0cihidHgsICJ0ZXgwIiwgTm9uZSksICJwYWxldHRlcyIsIFtdKQogICAgICAgICAgICBmb3IgdF9pZHgsIHRleCBpbiBlbnVtZXJhdGUodGV4dHVyZXMpOgogICAgICAgICAgICAgICAgc2F2ZWQgPSBGYWxzZQogICAgICAgICAgICAgICAgZm9yIHBfaWR4LCBwYWwgaW4gZW51bWVyYXRlKHBhbGV0dGVzKToKICAgICAgICAgICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICAgICAgICAgIGltZyA9IHRleC5yZW5kZXIocGFsKQogICAgICAgICAgICAgICAgICAgICAgICBpbWcuc2F2ZShvdXRfdGV4IC8gZiJ7cGF0aC5zdGVtfV90e3RfaWR4fV9we3BfaWR4fS5wbmciKQogICAgICAgICAgICAgICAgICAgICAgICB0ZXhfY291bnQgKz0gMQogICAgICAgICAgICAgICAgICAgICAgICBzYXZlZCA9IFRydWUKICAgICAgICAgICAgICAgICAgICAgICAgYnJlYWsKICAgICAgICAgICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgICAgICAgICAgaWYgbm90IHNhdmVkOgogICAgICAgICAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgICAgICAgICAgaW1nID0gdGV4LnJlbmRlcihOb25lKQogICAgICAgICAgICAgICAgICAgICAgICBpbWcuc2F2ZShvdXRfdGV4IC8gZiJ7cGF0aC5zdGVtfV90e3RfaWR4fV9yYXcucG5nIikKICAgICAgICAgICAgICAgICAgICAgICAgdGV4X2NvdW50ICs9IDEKICAgICAgICAgICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgICAgICAgICBwYXNzCiAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgIHBhc3MKCiMgMy4gRXh0cmFlciBzcHJpdGVzIDJEIChSR0NOICsgUkxDTikgYSBQTkcKc3ByX2NvdW50ID0gMApmb2xkZXJzID0gc29ydGVkKHtwLnBhcmVudCBmb3IgcCBpbiBvdXRfcmF3LnJnbG9iKCIqIikgaWYgcC5pc19maWxlKCl9KQpmb3IgZm9sZGVyIGluIGZvbGRlcnM6CiAgICBuY2dyX2ZpbGVzID0gW10KICAgIG5jbHJfZmlsZXMgPSBbXQogICAgZm9yIGYgaW4gc29ydGVkKGZvbGRlci5pdGVyZGlyKCkpOgogICAgICAgIGlmIG5vdCBmLmlzX2ZpbGUoKToKICAgICAgICAgICAgY29udGludWUKICAgICAgICBoZWFkID0gZi5yZWFkX2J5dGVzKClbOjRdCiAgICAgICAgaWYgaGVhZCA9PSBiIlJHQ04iOgogICAgICAgICAgICBuY2dyX2ZpbGVzLmFwcGVuZChmKQogICAgICAgIGVsaWYgaGVhZCA9PSBiIlJMQ04iOgogICAgICAgICAgICBuY2xyX2ZpbGVzLmFwcGVuZChmKQogICAgaWYgbmNncl9maWxlcyBhbmQgbmNscl9maWxlczoKICAgICAgICBwYWxfZGF0YSA9IG5jbHJfZmlsZXNbMF0ucmVhZF9ieXRlcygpCiAgICAgICAgcGFsX3JnYiA9IFtdCiAgICAgICAgcG9zID0gcGFsX2RhdGEuZmluZChiIlRUTFAiKQogICAgICAgIGlmIHBvcyAhPSAtMSBhbmQgcG9zICsgMTYgPD0gbGVuKHBhbF9kYXRhKToKICAgICAgICAgICAgcmF3X3BhbCA9IHBhbF9kYXRhW3BvcyArIDE2Ol0KICAgICAgICAgICAgZm9yIGkgaW4gcmFuZ2UoMCwgbWluKGxlbihyYXdfcGFsKSAtIDEsIDUxMiksIDIpOgogICAgICAgICAgICAgICAgYmdyNTU1ID0gc3RydWN0LnVucGFja19mcm9tKCI8SCIsIHJhd19wYWwsIGkpWzBdCiAgICAgICAgICAgICAgICByID0gKChiZ3I1NTUgJiAweDFGKSAqIDI1NSkgLy8gMzEKICAgICAgICAgICAgICAgIGcgPSAoKChiZ3I1NTUgPj4gNSkgJiAweDFGKSAqIDI1NSkgLy8gMzEKICAgICAgICAgICAgICAgIGIgPSAoKChiZ3I1NTUgPj4gMTApICYgMHgxRikgKiAyNTUpIC8vIDMxCiAgICAgICAgICAgICAgICBwYWxfcmdiLmFwcGVuZCgociwgZywgYikpCiAgICAgICAgaWYgbm90IHBhbF9yZ2I6CiAgICAgICAgICAgIHBhbF9yZ2IgPSBbKChpICogMTcpICUgMjU2LCAoaSAqIDMxKSAlIDI1NiwgKGkgKiA0NykgJSAyNTYpIGZvciBpIGluIHJhbmdlKDE2KV0KICAgICAgICBwYWxfcmdiWzBdID0gKDAsIDAsIDApCgogICAgICAgIGZvciBnZmlsZSBpbiBuY2dyX2ZpbGVzOgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICBnZGF0YSA9IGdmaWxlLnJlYWRfYnl0ZXMoKQogICAgICAgICAgICAgICAgcmFfcG9zID0gZ2RhdGEuZmluZChiIlJBSEMiKQogICAgICAgICAgICAgICAgaWYgcmFfcG9zICE9IC0xIGFuZCByYV9wb3MgKyAzMiA8PSBsZW4oZ2RhdGEpOgogICAgICAgICAgICAgICAgICAgIHRpbGVzX3ksIHRpbGVzX3ggPSBzdHJ1Y3QudW5wYWNrX2Zyb20oIjxISCIsIGdkYXRhLCByYV9wb3MgKyA4KQogICAgICAgICAgICAgICAgICAgIHRpbGVfZGF0YSA9IGdkYXRhW3JhX3BvcyArIDMyOl0KICAgICAgICAgICAgICAgICAgICBpZiAwIDwgdGlsZXNfeCA8PSAxMjggYW5kIDAgPCB0aWxlc195IDw9IDEyOCBhbmQgbGVuKHRpbGVfZGF0YSkgPj0gMzI6CiAgICAgICAgICAgICAgICAgICAgICAgIGltZyA9IEltYWdlLm5ldygiUkdCIiwgKHRpbGVzX3ggKiA4LCB0aWxlc195ICogOCksICgwLCAwLCAwKSkKICAgICAgICAgICAgICAgICAgICAgICAgcGl4ZWxzID0gaW1nLmxvYWQoKQogICAgICAgICAgICAgICAgICAgICAgICB0X2lkeCA9IDAKICAgICAgICAgICAgICAgICAgICAgICAgZm9yIHR5IGluIHJhbmdlKHRpbGVzX3kpOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgZm9yIHR4IGluIHJhbmdlKHRpbGVzX3gpOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIG9mZnNldCA9IHRfaWR4ICogMzIKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBpZiBvZmZzZXQgKyAzMiA8PSBsZW4odGlsZV9kYXRhKToKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgZm9yIHB5IGluIHJhbmdlKDgpOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgcm93X2J5dGVfaWR4ID0gb2Zmc2V0ICsgcHkgKiA0CiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBmb3IgcHggaW4gcmFuZ2UoMCwgOCwgMik6CiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgYl92YWwgPSB0aWxlX2RhdGFbcm93X2J5dGVfaWR4ICsgKHB4IC8vIDIpXQogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIGMwID0gYl92YWwgJiAweDBGCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgYzEgPSAoYl92YWwgPj4gNCkgJiAweDBGCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgaWYgYzAgIT0gMDoKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgcGl4ZWxzW3R4ICogOCArIHB4LCB0eSAqIDggKyBweV0gPSBwYWxfcmdiW2MwICUgbGVuKHBhbF9yZ2IpXQogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIGlmIGMxICE9IDA6CiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHBpeGVsc1t0eCAqIDggKyBweCArIDEsIHR5ICogOCArIHB5XSA9IHBhbF9yZ2JbYzEgJSBsZW4ocGFsX3JnYildCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgdF9pZHggKz0gMQogICAgICAgICAgICAgICAgICAgICAgICBpbWcuc2F2ZShvdXRfc3ByIC8gZiJ7Zm9sZGVyLm5hbWV9X3tnZmlsZS5zdGVtfS5wbmciKQogICAgICAgICAgICAgICAgICAgICAgICBzcHJfY291bnQgKz0gMQogICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgcGFzcwoKIyA0LiBDb3BpYXIgYXJjaGl2b3MgY2FuZGlkYXRvcyBhIHNjcmlwdHMvdGV4dG8geSBleHRyYWVyIGNhZGVuYXMgbGVnaWJsZXMKc2NyX2NvdW50ID0gMApzY3JpcHRfa2V5d29yZHMgPSAoInNjcmlwdCIsICJldmVudCIsICJldiIsICJtZXMiLCAibXNnIiwgInRleHQiLCAidGFsayIsICJzY2VuYXJpbyIsICJucGMiKQpmb3IgcGF0aCBpbiBvdXRfcmF3LnJnbG9iKCIqIik6CiAgICBpZiBub3QgcGF0aC5pc19maWxlKCk6CiAgICAgICAgY29udGludWUKICAgIHJlbF9wYXRoID0gcGF0aC5yZWxhdGl2ZV90byhvdXRfcmF3KQogICAgcmVsX2xvd2VyID0gc3RyKHJlbF9wYXRoKS5sb3dlcigpCiAgICBpZiBhbnkoayBpbiByZWxfbG93ZXIgZm9yIGsgaW4gc2NyaXB0X2tleXdvcmRzKSBvciBwYXRoLnN1ZmZpeC5sb3dlcigpIGluICgiLm1lcyIsICIuc2NyIiwgIi5ldiIsICIudHh0IiwgIi5ibWciKToKICAgICAgICB0cnk6CiAgICAgICAgICAgIHJhd19ieXRlcyA9IHBhdGgucmVhZF9ieXRlcygpCiAgICAgICAgICAgIHJhd19kZXN0ID0gb3V0X3NjciAvICJyYXciIC8gcmVsX3BhdGgKICAgICAgICAgICAgcmF3X2Rlc3QucGFyZW50Lm1rZGlyKHBhcmVudHM9VHJ1ZSwgZXhpc3Rfb2s9VHJ1ZSkKICAgICAgICAgICAgcmF3X2Rlc3Qud3JpdGVfYnl0ZXMocmF3X2J5dGVzKQoKICAgICAgICAgICAgYXNjaWlfc3RycyA9IHJlLmZpbmRhbGwoYiJbIC1+XXs0LH0iLCByYXdfYnl0ZXMpCiAgICAgICAgICAgIHR4dF9saW5lcyA9IFtzLmRlY29kZSgiYXNjaWkiLCBlcnJvcnM9Imlnbm9yZSIpIGZvciBzIGluIGFzY2lpX3N0cnNdCiAgICAgICAgICAgIHNqaXNfdGV4dCA9IHJhd19ieXRlcy5kZWNvZGUoInNoaWZ0X2ppcyIsIGVycm9ycz0iaWdub3JlIikKICAgICAgICAgICAganBfY2h1bmtzID0gcmUuZmluZGFsbChyIltcdTMwNDAtXHUzMGZmXHU0ZTAwLVx1OWZmZlx1ZmYwMS1cdWZmNWVBLVphLXowLTlfLiwhP++8ge+8n+OAguOAgeOAjOOAjeOAjuOAj117NCx9Iiwgc2ppc190ZXh0KQogICAgICAgICAgICBpZiBqcF9jaHVua3M6CiAgICAgICAgICAgICAgICB0eHRfbGluZXMuYXBwZW5kKCItLS0gU0hJRlQtSklTIC0tLSIpCiAgICAgICAgICAgICAgICB0eHRfbGluZXMuZXh0ZW5kKGpwX2NodW5rcykKICAgICAgICAgICAgaWYgdHh0X2xpbmVzOgogICAgICAgICAgICAgICAgdHh0X2Rlc3QgPSBvdXRfc2NyIC8gImRlY29kZWRfdGV4dCIgLyBmIntyZWxfcGF0aH0udHh0IgogICAgICAgICAgICAgICAgdHh0X2Rlc3QucGFyZW50Lm1rZGlyKHBhcmVudHM9VHJ1ZSwgZXhpc3Rfb2s9VHJ1ZSkKICAgICAgICAgICAgICAgIHR4dF9kZXN0LndyaXRlX3RleHQoIlxuIi5qb2luKHR4dF9saW5lcyksIGVuY29kaW5nPSJ1dGYtOCIpCiAgICAgICAgICAgIHNjcl9jb3VudCArPSAxCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgcGFzcwoKcHJpbnQoZiJUZXh0dXJhcyAzRDoge3RleF9jb3VudH0gfCBTcHJpdGVzIDJEOiB7c3ByX2NvdW50fSB8IFNjcmlwdHMvVGV4dG9zOiB7c2NyX2NvdW50fSIpCg=="))'
+          python3 /tmp/extract_rf3.py
+          find build/assets -type f | sort > build/assets/manifest.txt
+          wc -l build/assets/manifest.txt
+
+      - name: Remove ROM & ZIP before packaging
+        if: always()
+        run: rm -rf rom build/extract
+
+      - name: Upload decomp config & disassembly artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf3-decomp-init
+          path: |
+            build/config/
+            build/delinks/
+            build/asm/
+          compression-level: 6
+          if-no-files-found: warn
+
+      - name: Upload extracted assets artifact
+        if: ${{ inputs.extract_assets == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf3-assets-${{ inputs.audio_format }}
+          path: |
+            build/assets/textures_png/
+            build/assets/sprites_png/
+            build/assets/scripts/
+            build/assets/music/
+            build/assets/raw_files/
+            build/assets/manifest.txt
+          compression-level: 6
+          if-no-files-found: warn
