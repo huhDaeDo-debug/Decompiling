@@ -1,0 +1,339 @@
+name: RF3 Decomp, Disassemble & Asset Extractor
+
+on:
+  workflow_dispatch:
+    inputs:
+      gdrive_file_id:
+        description: "Google Drive File ID del ZIP de RF3"
+        required: true
+        default: "1lKXC3xC_eZTio_vIvck2uztdpyUjwygA"
+        type: string
+      extract_assets:
+        description: "Extraer scripts, musica, sprites y texturas de la ROM"
+        required: true
+        default: true
+        type: boolean
+      audio_format:
+        description: "Formato de salida para musica (ogg ocupa menos, wav es sin perdida)"
+        required: true
+        default: "ogg"
+        type: choice
+        options:
+          - ogg
+          - wav
+
+jobs:
+  init-decomp-and-assets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies, gdown & Rust
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl unzip python3-pip pkg-config libssl-dev \
+            cmake ninja-build ffmpeg libmpg123-dev libvorbis-dev libopus-dev
+          pip3 install --break-system-packages gdown ndspy pillow numpy
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo & dsd
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/dsd
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: dsd-cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            dsd-cargo-${{ runner.os }}-
+
+      - name: Install ds-decomp (dsd) & vgmstream-cli
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v dsd >/dev/null 2>&1; then
+            rm -rf /tmp/ds-decomp
+            git clone --depth 1 https://github.com/AetiasHax/ds-decomp.git /tmp/ds-decomp
+            cargo install --path /tmp/ds-decomp/cli
+          fi
+          if [ "${{ inputs.extract_assets }}" = "true" ] && ! command -v vgmstream-cli >/dev/null 2>&1; then
+            rm -rf /tmp/vgmstream
+            git clone --depth 1 https://github.com/vgmstream/vgmstream.git /tmp/vgmstream
+            cmake -B /tmp/vgmstream/build -S /tmp/vgmstream -G Ninja \
+              -DBUILD_CLI=ON -DUSE_FFMPEG=OFF -DBUILD_FFMPEG=OFF -DBUILD_FB2K=OFF \
+              -DBUILD_WINAMP=OFF -DBUILD_XMPLAY=OFF -DBUILD_AUDACIOUS=OFF || true
+            cmake --build /tmp/vgmstream/build --target vgmstream-cli || true
+            if [ -f /tmp/vgmstream/build/cli/vgmstream-cli ]; then
+              sudo cp /tmp/vgmstream/build/cli/vgmstream-cli /usr/local/bin/
+            else
+              echo "Aviso: vgmstream-cli no compilo; se usara fallback en Python para el SDAT."
+            fi
+          fi
+
+      - name: Download ZIP from Google Drive
+        run: |
+          set -e
+          mkdir -p rom/unzipped
+          gdown "${{ inputs.gdrive_file_id }}" -O rom/rf3.zip
+          ls -lh rom/rf3.zip
+
+      - name: Unzip ROM
+        run: |
+          set -e
+          unzip -o rom/rf3.zip -d rom/unzipped
+          NDS_FILE=$(find rom/unzipped -type f -iname "*.nds" | head -n 1)
+          if [ -z "$NDS_FILE" ]; then
+            echo "Error: No se encontro ningun archivo .nds dentro del ZIP."
+            ls -laR rom/unzipped
+            exit 1
+          fi
+          mv "$NDS_FILE" rom/rf3.nds
+          ls -lh rom/rf3.nds
+
+      - name: Extract ROM, initialize dsd config, and disassemble
+        run: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          mkdir -p build/extract build/config build/delinks build/asm
+          dsd rom extract --rom rom/rf3.nds --output-path build/extract
+          dsd init \
+            --rom-config build/extract/config.yaml \
+            --output-path build/config \
+            --build-path build/delinks \
+            --allow-unknown-function-calls
+          while IFS= read -r cfg; do
+            rel_dir=$(dirname "${cfg#build/config/}")
+            mkdir -p "build/asm/$rel_dir"
+            dsd dis --config-path "$cfg" --asm-path "build/asm/$rel_dir"
+          done < <(find build/config -name "config.yaml")
+
+      - name: Extract Music (SDAT -> WAV/OGG)
+        if: ${{ inputs.extract_assets == true }}
+        run: |
+          set -e
+          mkdir -p build/assets/music
+          SDAT_FILE=$(find build/extract -type f -iname "*.sdat" | head -n 1)
+          if [ -z "$SDAT_FILE" ]; then
+            echo "No se encontro archivo .sdat en build/extract"
+            exit 0
+          fi
+          echo "Extrayendo audio desde: $SDAT_FILE"
+          if command -v vgmstream-cli >/dev/null 2>&1; then
+            vgmstream-cli -o "build/assets/music/track_%03s.wav" "$SDAT_FILE" || true
+          fi
+          WAV_COUNT=$(find build/assets/music -maxdepth 1 -type f -iname "*.wav" | wc -l)
+          if [ "$WAV_COUNT" -eq 0 ]; then
+            echo "Ejecutando fallback Python para extraer bloques internos del SDAT..."
+            printf '%s\n' \
+            aW1wb3J0IG9zCmltcG9ydCBzdHJ1Y3QKZnJvbSBwYXRobGliIGltcG9ydCBQYXRoCgpzZGF0X2Vu
+            diA9IG9zLmVudmlyb24uZ2V0KCJTREFUX0ZJTEUiLCAiIikKc2RhdF9wYXRoID0gUGF0aChzZGF0
+            X2VudikgaWYgc2RhdF9lbnYgZWxzZSBQYXRoKCJidWlsZC9leHRyYWN0L2ZpbGVzL3Jlcy9vYmov
+            c291bmRfZGF0YS5zZGF0IikKY2FuZGlkYXRlcyA9IGxpc3QoUGF0aCgiYnVpbGQvZXh0cmFjdCIp
+            LnJnbG9iKCIqLnNkYXQiKSkKaWYgY2FuZGlkYXRlczoKICAgIHNkYXRfcGF0aCA9IGNhbmRpZGF0
+            ZXNbMF0KCm91dF9kaXIgPSBQYXRoKCJidWlsZC9hc3NldHMvbXVzaWMiKQpvdXRfZGlyLm1rZGly
+            KHBhcmVudHM9VHJ1ZSwgZXhpc3Rfb2s9VHJ1ZSkKaWYgc2RhdF9wYXRoLmV4aXN0cygpOgogICAg
+            ZGF0YSA9IHNkYXRfcGF0aC5yZWFkX2J5dGVzKCkKICAgIG1hcmtlcnMgPSB7CiAgICAgICAgYiJT
+            VFJNIjogIi5zdHJtIiwKICAgICAgICBiIlNXQVYiOiAiLnN3YXYiLAogICAgICAgIGIiU1NFUSI6
+            ICIuc3NlcSIsCiAgICAgICAgYiJTQk5LIjogIi5zYm5rIiwKICAgICAgICBiIlJJRkYiOiAiLndh
+            diIsCiAgICB9CiAgICBleHRyYWN0ZWQgPSAwCiAgICBmb3IgbWFnaWMsIGV4dCBpbiBtYXJrZXJz
+            Lml0ZW1zKCk6CiAgICAgICAgcG9zID0gMAogICAgICAgIGlkeCA9IDAKICAgICAgICB3aGlsZSBU
+            cnVlOgogICAgICAgICAgICBmb3VuZCA9IGRhdGEuZmluZChtYWdpYywgcG9zKQogICAgICAgICAg
+            ICBpZiBmb3VuZCA9PSAtMToKICAgICAgICAgICAgICAgIGJyZWFrCiAgICAgICAgICAgIGNodW5r
+            ID0gZGF0YVtmb3VuZDpdCiAgICAgICAgICAgIHNpemUgPSBsZW4oY2h1bmspCiAgICAgICAgICAg
+            IGlmIGxlbihjaHVuaykgPj0gMTI6CiAgICAgICAgICAgICAgICBoZHJfc2l6ZSA9IHN0cnVjdC51
+            bnBhY2tfZnJvbSgiPEkiLCBjaHVuaywgOClbMF0KICAgICAgICAgICAgICAgIGlmIDE2IDw9IGhk
+            cl9zaXplIDw9IGxlbihjaHVuayk6CiAgICAgICAgICAgICAgICAgICAgc2l6ZSA9IGhkcl9zaXpl
+            CiAgICAgICAgICAgIChvdXRfZGlyIC8gZiJzZGF0X3tleHRbMTpdfV97aWR4OjA0ZH17ZXh0fSIp
+            LndyaXRlX2J5dGVzKGNodW5rWzpzaXplXSkKICAgICAgICAgICAgaWR4ICs9IDEKICAgICAgICAg
+            ICAgZXh0cmFjdGVkICs9IDEKICAgICAgICAgICAgcG9zID0gZm91bmQgKyBtYXgoNCwgc2l6ZSkK
+            ICAgIHByaW50KGYiQmxvcXVlcyBTREFUIGV4dHJhaWRvcyBwb3IgZmFsbGJhY2s6IHtleHRyYWN0
+            ZWR9IikKZWxzZToKICAgIHByaW50KGYiTm8gZXhpc3RlIGVsIGFyY2hpdm8gU0RBVCBlbjoge3Nk
+            YXRfcGF0aH0iKQo=
+              | base64 -d > /tmp/extract_sdat.py
+            SDAT_FILE="$SDAT_FILE" python3 /tmp/extract_sdat.py
+          fi
+          if [ "${{ inputs.audio_format }}" = "ogg" ]; then
+            shopt -s nullglob
+            for wav in build/assets/music/*.wav; do
+              ffmpeg -y -loglevel error -i "$wav" -c:a libvorbis -q:a 5 "${wav%.wav}.ogg"
+              rm -f "$wav"
+            done
+            shopt -u nullglob
+          fi
+          ls -lh build/assets/music | head -n 30
+
+      - name: Extract Textures, Sprites, Scripts & Raw Files
+        if: ${{ inputs.extract_assets == true }}
+        run: |
+          set -e
+          mkdir -p build/assets/textures_png build/assets/sprites_png build/assets/scripts/raw build/assets/scripts/decoded_text build/assets/raw_files
+          if [ -d "build/extract/files" ]; then
+            cp -r build/extract/files/. build/assets/raw_files/
+          fi
+          printf '%s\n' \
+            aW1wb3J0IG9zCmltcG9ydCByZQppbXBvcnQgc3RydWN0CmZyb20gcGF0aGxpYiBpbXBvcnQgUGF0
+            aApmcm9tIFBJTCBpbXBvcnQgSW1hZ2UKaW1wb3J0IG5kc3B5LmJ0eDAKaW1wb3J0IG5kc3B5Lmx6
+            MTAKaW1wb3J0IG5kc3B5Lm5hcmMKCm91dF9yYXcgPSBQYXRoKCJidWlsZC9hc3NldHMvcmF3X2Zp
+            bGVzIikKb3V0X3RleCA9IFBhdGgoImJ1aWxkL2Fzc2V0cy90ZXh0dXJlc19wbmciKQpvdXRfc3By
+            ID0gUGF0aCgiYnVpbGQvYXNzZXRzL3Nwcml0ZXNfcG5nIikKb3V0X3NjciA9IFBhdGgoImJ1aWxk
+            L2Fzc2V0cy9zY3JpcHRzIikKCmlmIG5vdCBvdXRfcmF3LmV4aXN0cygpOgogICAgcHJpbnQoIk5v
+            IGV4aXN0ZSBidWlsZC9hc3NldHMvcmF3X2ZpbGVzIikKICAgIHJhaXNlIFN5c3RlbUV4aXQoMCkK
+            CiMgMS4gRGVzY29tcHJpbWlyIExaMTAgeSBkZXNlbXBhcXVldGFyIE5BUkMKZm9yIGZwYXRoIGlu
+            IGxpc3Qob3V0X3Jhdy5yZ2xvYigiKiIpKToKICAgIGlmIG5vdCBmcGF0aC5pc19maWxlKCk6CiAg
+            ICAgICAgY29udGludWUKICAgIHRyeToKICAgICAgICBkYXRhID0gZnBhdGgucmVhZF9ieXRlcygp
+            CiAgICAgICAgaWYgbGVuKGRhdGEpID4gNCBhbmQgZGF0YVswXSA9PSAweDEwOgogICAgICAgICAg
+            ICB0cnk6CiAgICAgICAgICAgICAgICBkZWMgPSBuZHNweS5sejEwLmRlY29tcHJlc3MoZGF0YSkK
+            ICAgICAgICAgICAgICAgIGZwYXRoLndpdGhfc3VmZml4KGZwYXRoLnN1ZmZpeCArICIuZGVjIiku
+            d3JpdGVfYnl0ZXMoZGVjKQogICAgICAgICAgICAgICAgZGF0YSA9IGRlYwogICAgICAgICAgICBl
+            eGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgcGFzcwogICAgICAgIGlmIGRhdGFbOjRd
+            ID09IGIiTkFSQyI6CiAgICAgICAgICAgIG5hcmMgPSBuZHNweS5uYXJjLk5BUkMoZGF0YSkKICAg
+            ICAgICAgICAgbmFyY19kaXIgPSBmcGF0aC5wYXJlbnQgLyBmIntmcGF0aC5zdGVtfV9uYXJjIgog
+            ICAgICAgICAgICBuYXJjX2Rpci5ta2RpcihleGlzdF9vaz1UcnVlKQogICAgICAgICAgICBmb3Ig
+            aWR4LCBzdWJkYXRhIGluIGVudW1lcmF0ZShuYXJjLmZpbGVzKToKICAgICAgICAgICAgICAgIGV4
+            dCA9ICIuYmluIgogICAgICAgICAgICAgICAgaWYgbGVuKHN1YmRhdGEpID49IDQgYW5kIHN1YmRh
+            dGFbOjRdLmlzYWxwaGEoKToKICAgICAgICAgICAgICAgICAgICBleHQgPSAiLiIgKyBzdWJkYXRh
+            Wzo0XS5kZWNvZGUoImFzY2lpIiwgZXJyb3JzPSJpZ25vcmUiKS5sb3dlcigpWzo6LTFdCiAgICAg
+            ICAgICAgICAgICAobmFyY19kaXIgLyBmIntpZHg6MDRkfXtleHR9Iikud3JpdGVfYnl0ZXMoc3Vi
+            ZGF0YSkKICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgcGFzcwoKIyAyLiBFeHRyYWVyIHRl
+            eHR1cmFzIDNEIChCVFgwKSBhIFBORwp0ZXhfY291bnQgPSAwCmZvciBwYXRoIGluIG91dF9yYXcu
+            cmdsb2IoIioiKToKICAgIGlmIG5vdCBwYXRoLmlzX2ZpbGUoKToKICAgICAgICBjb250aW51ZQog
+            ICAgdHJ5OgogICAgICAgIGRhdGEgPSBwYXRoLnJlYWRfYnl0ZXMoKQogICAgICAgIGlmIGRhdGFb
+            OjRdID09IGIiQlRYMCI6CiAgICAgICAgICAgIGJ0eCA9IG5kc3B5LmJ0eDAuQlRYMChkYXRhKQog
+            ICAgICAgICAgICB0ZXh0dXJlcyA9IGdldGF0dHIoYnR4LCAidGV4dHVyZXMiLCBOb25lKSBvciBn
+            ZXRhdHRyKGdldGF0dHIoYnR4LCAidGV4MCIsIE5vbmUpLCAidGV4dHVyZXMiLCBbXSkKICAgICAg
+            ICAgICAgcGFsZXR0ZXMgPSBnZXRhdHRyKGJ0eCwgInBhbGV0dGVzIiwgTm9uZSkgb3IgZ2V0YXR0
+            cihnZXRhdHRyKGJ0eCwgInRleDAiLCBOb25lKSwgInBhbGV0dGVzIiwgW10pCiAgICAgICAgICAg
+            IGZvciB0X2lkeCwgdGV4IGluIGVudW1lcmF0ZSh0ZXh0dXJlcyk6CiAgICAgICAgICAgICAgICBz
+            YXZlZCA9IEZhbHNlCiAgICAgICAgICAgICAgICBmb3IgcF9pZHgsIHBhbCBpbiBlbnVtZXJhdGUo
+            cGFsZXR0ZXMpOgogICAgICAgICAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgICAgICAg
+            ICAgaW1nID0gdGV4LnJlbmRlcihwYWwpCiAgICAgICAgICAgICAgICAgICAgICAgIGltZy5zYXZl
+            KG91dF90ZXggLyBmIntwYXRoLnN0ZW19X3R7dF9pZHh9X3B7cF9pZHh9LnBuZyIpCiAgICAgICAg
+            ICAgICAgICAgICAgICAgIHRleF9jb3VudCArPSAxCiAgICAgICAgICAgICAgICAgICAgICAgIHNh
+            dmVkID0gVHJ1ZQogICAgICAgICAgICAgICAgICAgICAgICBicmVhawogICAgICAgICAgICAgICAg
+            ICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgICAgICAgICAgICAgIGNvbnRpbnVlCiAg
+            ICAgICAgICAgICAgICBpZiBub3Qgc2F2ZWQ6CiAgICAgICAgICAgICAgICAgICAgdHJ5OgogICAg
+            ICAgICAgICAgICAgICAgICAgICBpbWcgPSB0ZXgucmVuZGVyKE5vbmUpCiAgICAgICAgICAgICAg
+            ICAgICAgICAgIGltZy5zYXZlKG91dF90ZXggLyBmIntwYXRoLnN0ZW19X3R7dF9pZHh9X3Jhdy5w
+            bmciKQogICAgICAgICAgICAgICAgICAgICAgICB0ZXhfY291bnQgKz0gMQogICAgICAgICAgICAg
+            ICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgICAgICAgICAgICAgIHBhc3MKICAg
+            IGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgcGFzcwoKIyAzLiBFeHRyYWVyIHNwcml0ZXMgMkQg
+            KFJHQ04gKyBSTENOKSBhIFBORwpzcHJfY291bnQgPSAwCmZvbGRlcnMgPSBzb3J0ZWQoe3AucGFy
+            ZW50IGZvciBwIGluIG91dF9yYXcucmdsb2IoIioiKSBpZiBwLmlzX2ZpbGUoKX0pCmZvciBmb2xk
+            ZXIgaW4gZm9sZGVyczoKICAgIG5jZ3JfZmlsZXMgPSBbXQogICAgbmNscl9maWxlcyA9IFtdCiAg
+            ICBmb3IgZiBpbiBzb3J0ZWQoZm9sZGVyLml0ZXJkaXIoKSk6CiAgICAgICAgaWYgbm90IGYuaXNf
+            ZmlsZSgpOgogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGhlYWQgPSBmLnJlYWRfYnl0ZXMo
+            KVs6NF0KICAgICAgICBpZiBoZWFkID09IGIiUkdDTiI6CiAgICAgICAgICAgIG5jZ3JfZmlsZXMu
+            YXBwZW5kKGYpCiAgICAgICAgZWxpZiBoZWFkID09IGIiUkxDTiI6CiAgICAgICAgICAgIG5jbHJf
+            ZmlsZXMuYXBwZW5kKGYpCiAgICBpZiBuY2dyX2ZpbGVzIGFuZCBuY2xyX2ZpbGVzOgogICAgICAg
+            IHBhbF9kYXRhID0gbmNscl9maWxlc1swXS5yZWFkX2J5dGVzKCkKICAgICAgICBwYWxfcmdiID0g
+            W10KICAgICAgICBwb3MgPSBwYWxfZGF0YS5maW5kKGIiVFRMUCIpCiAgICAgICAgaWYgcG9zICE9
+            IC0xIGFuZCBwb3MgKyAxNiA8PSBsZW4ocGFsX2RhdGEpOgogICAgICAgICAgICByYXdfcGFsID0g
+            cGFsX2RhdGFbcG9zICsgMTY6XQogICAgICAgICAgICBmb3IgaSBpbiByYW5nZSgwLCBtaW4obGVu
+            KHJhd19wYWwpIC0gMSwgNTEyKSwgMik6CiAgICAgICAgICAgICAgICBiZ3I1NTUgPSBzdHJ1Y3Qu
+            dW5wYWNrX2Zyb20oIjxIIiwgcmF3X3BhbCwgaSlbMF0KICAgICAgICAgICAgICAgIHIgPSAoKGJn
+            cjU1NSAmIDB4MUYpICogMjU1KSAvLyAzMQogICAgICAgICAgICAgICAgZyA9ICgoKGJncjU1NSA+
+            PiA1KSAmIDB4MUYpICogMjU1KSAvLyAzMQogICAgICAgICAgICAgICAgYiA9ICgoKGJncjU1NSA+
+            PiAxMCkgJiAweDFGKSAqIDI1NSkgLy8gMzEKICAgICAgICAgICAgICAgIHBhbF9yZ2IuYXBwZW5k
+            KChyLCBnLCBiKSkKICAgICAgICBpZiBub3QgcGFsX3JnYjoKICAgICAgICAgICAgcGFsX3JnYiA9
+            IFsoKGkgKiAxNykgJSAyNTYsIChpICogMzEpICUgMjU2LCAoaSAqIDQ3KSAlIDI1NikgZm9yIGkg
+            aW4gcmFuZ2UoMTYpXQogICAgICAgIHBhbF9yZ2JbMF0gPSAoMCwgMCwgMCkKCiAgICAgICAgZm9y
+            IGdmaWxlIGluIG5jZ3JfZmlsZXM6CiAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgIGdk
+            YXRhID0gZ2ZpbGUucmVhZF9ieXRlcygpCiAgICAgICAgICAgICAgICByYV9wb3MgPSBnZGF0YS5m
+            aW5kKGIiUkFIQyIpCiAgICAgICAgICAgICAgICBpZiByYV9wb3MgIT0gLTEgYW5kIHJhX3BvcyAr
+            IDMyIDw9IGxlbihnZGF0YSk6CiAgICAgICAgICAgICAgICAgICAgdGlsZXNfeSwgdGlsZXNfeCA9
+            IHN0cnVjdC51bnBhY2tfZnJvbSgiPEhIIiwgZ2RhdGEsIHJhX3BvcyArIDgpCiAgICAgICAgICAg
+            ICAgICAgICAgdGlsZV9kYXRhID0gZ2RhdGFbcmFfcG9zICsgMzI6XQogICAgICAgICAgICAgICAg
+            ICAgIGlmIDAgPCB0aWxlc194IDw9IDEyOCBhbmQgMCA8IHRpbGVzX3kgPD0gMTI4IGFuZCBsZW4o
+            dGlsZV9kYXRhKSA+PSAzMjoKICAgICAgICAgICAgICAgICAgICAgICAgaW1nID0gSW1hZ2UubmV3
+            KCJSR0IiLCAodGlsZXNfeCAqIDgsIHRpbGVzX3kgKiA4KSwgKDAsIDAsIDApKQogICAgICAgICAg
+            ICAgICAgICAgICAgICBwaXhlbHMgPSBpbWcubG9hZCgpCiAgICAgICAgICAgICAgICAgICAgICAg
+            IHRfaWR4ID0gMAogICAgICAgICAgICAgICAgICAgICAgICBmb3IgdHkgaW4gcmFuZ2UodGlsZXNf
+            eSk6CiAgICAgICAgICAgICAgICAgICAgICAgICAgICBmb3IgdHggaW4gcmFuZ2UodGlsZXNfeCk6
+            CiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgb2Zmc2V0ID0gdF9pZHggKiAzMgogICAg
+            ICAgICAgICAgICAgICAgICAgICAgICAgICAgIGlmIG9mZnNldCArIDMyIDw9IGxlbih0aWxlX2Rh
+            dGEpOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBmb3IgcHkgaW4gcmFuZ2Uo
+            OCk6CiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICByb3dfYnl0ZV9pZHgg
+            PSBvZmZzZXQgKyBweSAqIDQKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            IGZvciBweCBpbiByYW5nZSgwLCA4LCAyKToKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgICAgICAgICAgICBiX3ZhbCA9IHRpbGVfZGF0YVtyb3dfYnl0ZV9pZHggKyAocHggLy8gMild
+            CiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgYzAgPSBiX3ZhbCAm
+            IDB4MEYKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBjMSA9IChi
+            X3ZhbCA+PiA0KSAmIDB4MEYKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgICBpZiBjMCAhPSAwOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgICAgICBwaXhlbHNbdHggKiA4ICsgcHgsIHR5ICogOCArIHB5XSA9IHBhbF9yZ2JbYzAgJSBs
+            ZW4ocGFsX3JnYildCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            aWYgYzEgIT0gMDoKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+            ICAgcGl4ZWxzW3R4ICogOCArIHB4ICsgMSwgdHkgKiA4ICsgcHldID0gcGFsX3JnYltjMSAlIGxl
+            bihwYWxfcmdiKV0KICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICB0X2lkeCArPSAxCiAg
+            ICAgICAgICAgICAgICAgICAgICAgIGltZy5zYXZlKG91dF9zcHIgLyBmIntmb2xkZXIubmFtZX1f
+            e2dmaWxlLnN0ZW19LnBuZyIpCiAgICAgICAgICAgICAgICAgICAgICAgIHNwcl9jb3VudCArPSAx
+            CiAgICAgICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgICAgICBwYXNzCgojIDQu
+            IENvcGlhciBhcmNoaXZvcyBjYW5kaWRhdG9zIGEgc2NyaXB0cy90ZXh0byB5IGV4dHJhZXIgY2Fk
+            ZW5hcyBsZWdpYmxlcwpzY3JfY291bnQgPSAwCnNjcmlwdF9rZXl3b3JkcyA9ICgic2NyaXB0Iiwg
+            ImV2ZW50IiwgImV2IiwgIm1lcyIsICJtc2ciLCAidGV4dCIsICJ0YWxrIiwgInNjZW5hcmlvIiwg
+            Im5wYyIpCmZvciBwYXRoIGluIG91dF9yYXcucmdsb2IoIioiKToKICAgIGlmIG5vdCBwYXRoLmlz
+            X2ZpbGUoKToKICAgICAgICBjb250aW51ZQogICAgcmVsX3BhdGggPSBwYXRoLnJlbGF0aXZlX3Rv
+            KG91dF9yYXcpCiAgICByZWxfbG93ZXIgPSBzdHIocmVsX3BhdGgpLmxvd2VyKCkKICAgIGlmIGFu
+            eShrIGluIHJlbF9sb3dlciBmb3IgayBpbiBzY3JpcHRfa2V5d29yZHMpIG9yIHBhdGguc3VmZml4
+            Lmxvd2VyKCkgaW4gKCIubWVzIiwgIi5zY3IiLCAiLmV2IiwgIi50eHQiLCAiLmJtZyIpOgogICAg
+            ICAgIHRyeToKICAgICAgICAgICAgcmF3X2J5dGVzID0gcGF0aC5yZWFkX2J5dGVzKCkKICAgICAg
+            ICAgICAgcmF3X2Rlc3QgPSBvdXRfc2NyIC8gInJhdyIgLyByZWxfcGF0aAogICAgICAgICAgICBy
+            YXdfZGVzdC5wYXJlbnQubWtkaXIocGFyZW50cz1UcnVlLCBleGlzdF9vaz1UcnVlKQogICAgICAg
+            ICAgICByYXdfZGVzdC53cml0ZV9ieXRlcyhyYXdfYnl0ZXMpCgogICAgICAgICAgICBhc2NpaV9z
+            dHJzID0gcmUuZmluZGFsbChiIlsgLX5dezQsfSIsIHJhd19ieXRlcykKICAgICAgICAgICAgdHh0
+            X2xpbmVzID0gW3MuZGVjb2RlKCJhc2NpaSIsIGVycm9ycz0iaWdub3JlIikgZm9yIHMgaW4gYXNj
+            aWlfc3Ryc10KICAgICAgICAgICAgc2ppc190ZXh0ID0gcmF3X2J5dGVzLmRlY29kZSgic2hpZnRf
+            amlzIiwgZXJyb3JzPSJpZ25vcmUiKQogICAgICAgICAgICBqcF9jaHVua3MgPSByZS5maW5kYWxs
+            KHIiW1x1MzA0MC1cdTMwZmZcdTRlMDAtXHU5ZmZmXHVmZjAxLVx1ZmY1ZUEtWmEtejAtOV8uLCE/
+            77yB77yf44CC44CB44CM44CN44CO44CPXXs0LH0iLCBzamlzX3RleHQpCiAgICAgICAgICAgIGlm
+            IGpwX2NodW5rczoKICAgICAgICAgICAgICAgIHR4dF9saW5lcy5hcHBlbmQoIi0tLSBTSElGVC1K
+            SVMgLS0tIikKICAgICAgICAgICAgICAgIHR4dF9saW5lcy5leHRlbmQoanBfY2h1bmtzKQogICAg
+            ICAgICAgICBpZiB0eHRfbGluZXM6CiAgICAgICAgICAgICAgICB0eHRfZGVzdCA9IG91dF9zY3Ig
+            LyAiZGVjb2RlZF90ZXh0IiAvIGYie3JlbF9wYXRofS50eHQiCiAgICAgICAgICAgICAgICB0eHRf
+            ZGVzdC5wYXJlbnQubWtkaXIocGFyZW50cz1UcnVlLCBleGlzdF9vaz1UcnVlKQogICAgICAgICAg
+            ICAgICAgdHh0X2Rlc3Qud3JpdGVfdGV4dCgiXG4iLmpvaW4odHh0X2xpbmVzKSwgZW5jb2Rpbmc9
+            InV0Zi04IikKICAgICAgICAgICAgc2NyX2NvdW50ICs9IDEKICAgICAgICBleGNlcHQgRXhjZXB0
+            aW9uOgogICAgICAgICAgICBwYXNzCgpwcmludChmIlRleHR1cmFzIDNEOiB7dGV4X2NvdW50fSB8
+            IFNwcml0ZXMgMkQ6IHtzcHJfY291bnR9IHwgU2NyaXB0cy9UZXh0b3M6IHtzY3JfY291bnR9IikK
+            | base64 -d > /tmp/extract_rf3.py
+          python3 /tmp/extract_rf3.py
+          find build/assets -type f | sort > build/assets/manifest.txt
+          wc -l build/assets/manifest.txt
+
+      - name: Remove ROM & ZIP before packaging
+        if: always()
+        run: rm -rf rom build/extract
+
+      - name: Upload decomp config & disassembly artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf3-decomp-init
+          path: |
+            build/config/
+            build/delinks/
+            build/asm/
+          compression-level: 6
+          if-no-files-found: warn
+
+      - name: Upload extracted assets artifact
+        if: ${{ inputs.extract_assets == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf3-assets-${{ inputs.audio_format }}
+          path: |
+            build/assets/textures_png/
+            build/assets/sprites_png/
+            build/assets/scripts/
+            build/assets/music/
+            build/assets/raw_files/
+            build/assets/manifest.txt
+          compression-level: 6
+          if-no-files-found: warn
