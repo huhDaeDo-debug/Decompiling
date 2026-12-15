@@ -1,0 +1,397 @@
+name: RF3 Decomp, Disassemble & Asset Extractor
+
+on:
+  workflow_dispatch:
+    inputs:
+      gdrive_file_id:
+        description: "Google Drive File ID del ZIP de RF3"
+        required: true
+        default: "1lKXC3xC_eZTio_vIvck2uztdpyUjwygA"
+        type: string
+      extract_assets:
+        description: "Extraer scripts, musica, sprites y texturas de la ROM"
+        required: true
+        default: true
+        type: boolean
+      audio_format:
+        description: "Formato de salida para musica (ogg ocupa menos, wav es sin perdida)"
+        required: true
+        default: "ogg"
+        type: choice
+        options:
+          - ogg
+          - wav
+
+jobs:
+  init-decomp-and-assets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies, gdown & Rust
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl unzip python3-pip pkg-config libssl-dev \
+            cmake ninja-build ffmpeg libmpg123-dev libvorbis-dev libopus-dev
+          pip3 install --break-system-packages gdown ndspy pillow numpy
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo & dsd
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/dsd
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: dsd-cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            dsd-cargo-${{ runner.os }}-
+
+      - name: Install ds-decomp (dsd) & vgmstream-cli
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v dsd >/dev/null 2>&1; then
+            rm -rf /tmp/ds-decomp
+            git clone --depth 1 https://github.com/AetiasHax/ds-decomp.git /tmp/ds-decomp
+            cargo install --path /tmp/ds-decomp/cli
+          fi
+          if [ "${{ inputs.extract_assets }}" = "true" ] && ! command -v vgmstream-cli >/dev/null 2>&1; then
+            rm -rf /tmp/vgmstream
+            git clone --depth 1 https://github.com/vgmstream/vgmstream.git /tmp/vgmstream
+            cmake -B /tmp/vgmstream/build -S /tmp/vgmstream -G Ninja \
+              -DBUILD_CLI=ON -DUSE_FFMPEG=OFF -DBUILD_FFMPEG=OFF -DBUILD_FB2K=OFF \
+              -DBUILD_WINAMP=OFF -DBUILD_XMPLAY=OFF -DBUILD_AUDACIOUS=OFF || true
+            cmake --build /tmp/vgmstream/build --target vgmstream-cli || true
+            if [ -f /tmp/vgmstream/build/cli/vgmstream-cli ]; then
+              sudo cp /tmp/vgmstream/build/cli/vgmstream-cli /usr/local/bin/
+            else
+              echo "Aviso: vgmstream-cli no compilo; se usara fallback en Python para el SDAT."
+            fi
+          fi
+
+      - name: Download ZIP from Google Drive
+        run: |
+          set -e
+          mkdir -p rom/unzipped
+          gdown "${{ inputs.gdrive_file_id }}" -O rom/rf3.zip
+          ls -lh rom/rf3.zip
+
+      - name: Unzip ROM
+        run: |
+          set -e
+          unzip -o rom/rf3.zip -d rom/unzipped
+          NDS_FILE=$(find rom/unzipped -type f -iname "*.nds" | head -n 1)
+          if [ -z "$NDS_FILE" ]; then
+            echo "Error: No se encontro ningun archivo .nds dentro del ZIP."
+            ls -laR rom/unzipped
+            exit 1
+          fi
+          mv "$NDS_FILE" rom/rf3.nds
+          ls -lh rom/rf3.nds
+
+      - name: Extract ROM, initialize dsd config, and disassemble
+        run: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          mkdir -p build/extract build/config build/delinks build/asm
+          dsd rom extract --rom rom/rf3.nds --output-path build/extract
+          dsd init \
+            --rom-config build/extract/config.yaml \
+            --output-path build/config \
+            --build-path build/delinks \
+            --allow-unknown-function-calls
+          while IFS= read -r cfg; do
+            rel_dir=$(dirname "${cfg#build/config/}")
+            mkdir -p "build/asm/$rel_dir"
+            dsd dis --config-path "$cfg" --asm-path "build/asm/$rel_dir"
+          done < <(find build/config -name "config.yaml")
+
+      - name: Extract Music (SDAT -> WAV/OGG)
+        if: ${{ inputs.extract_assets == true }}
+        run: |
+          set -e
+          mkdir -p build/assets/music
+          SDAT_FILE=$(find build/extract -type f -iname "*.sdat" | head -n 1)
+          if [ -z "$SDAT_FILE" ]; then
+            echo "No se encontro archivo .sdat en build/extract"
+            exit 0
+          fi
+          echo "Extrayendo audio desde: $SDAT_FILE"
+          if command -v vgmstream-cli >/dev/null 2>&1; then
+            vgmstream-cli -S 0 -o "build/assets/music/track_%03s_%n.wav" "$SDAT_FILE" || true
+          fi
+          WAV_COUNT=$(find build/assets/music -maxdepth 1 -type f -iname "*.wav" | wc -l)
+          if [ "$WAV_COUNT" -eq 0 ]; then
+            echo "Ejecutando fallback Python para extraer bloques internos del SDAT..."
+            cat << 'EOF' > /tmp/extract_sdat.py
+            import os
+            import struct
+            from pathlib import Path
+
+            sdat_env = os.environ.get("SDAT_FILE", "")
+            sdat_path = Path(sdat_env) if sdat_env else Path("build/extract/sound.sdat")
+            candidates = list(Path("build/extract").rglob("*.sdat"))
+            if candidates:
+                sdat_path = candidates[0]
+
+            out_dir = Path("build/assets/music")
+            if sdat_path.exists():
+                data = sdat_path.read_bytes()
+                markers = {
+                    b"STRM": ".strm",
+                    b"SWAV": ".swav",
+                    b"SSEQ": ".sseq",
+                    b"SBNK": ".sbnk",
+                    b"RIFF": ".wav",
+                }
+                extracted = 0
+                for magic, ext in markers.items():
+                    pos = 0
+                    idx = 0
+                    while True:
+                        found = data.find(magic, pos)
+                        if found == -1:
+                            break
+                        chunk = data[found:]
+                        size = len(chunk)
+                        if len(chunk) >= 12:
+                            hdr_size = struct.unpack_from("<I", chunk, 8)[0]
+                            if 16 <= hdr_size <= len(chunk):
+                                size = hdr_size
+                        (out_dir / f"sdat_{ext[1:]}_{idx:04d}{ext}").write_bytes(chunk[:size])
+                        idx += 1
+                        extracted += 1
+                        pos = found + max(4, size)
+                print(f"Bloques SDAT extraidos por fallback: {extracted}")
+            EOF
+            SDAT_FILE="$SDAT_FILE" python3 /tmp/extract_sdat.py
+          fi
+          if [ "${{ inputs.audio_format }}" = "ogg" ]; then
+            shopt -s nullglob
+            for wav in build/assets/music/*.wav; do
+              ffmpeg -y -loglevel error -i "$wav" -c:a libvorbis -q:a 5 "${wav%.wav}.ogg"
+              rm -f "$wav"
+            done
+            shopt -u nullglob
+          fi
+          ls -lh build/assets/music | head -n 30
+
+      - name: Extract Textures, Sprites, Scripts & Raw Files
+        if: ${{ inputs.extract_assets == true }}
+        run: |
+          set -e
+          mkdir -p build/assets/textures_png build/assets/sprites_png build/assets/scripts/raw build/assets/scripts/decoded_text build/assets/raw_files
+          if [ -d "build/extract/files" ]; then
+            cp -r build/extract/files/. build/assets/raw_files/
+          fi
+          cat << 'EOF' > /tmp/extract_rf3.py
+            import os
+            import re
+            import struct
+            from pathlib import Path
+            from PIL import Image
+            import ndspy.btx0
+            import ndspy.lz10
+            import ndspy.narc
+
+            out_raw = Path("build/assets/raw_files")
+            out_tex = Path("build/assets/textures_png")
+            out_spr = Path("build/assets/sprites_png")
+            out_scr = Path("build/assets/scripts")
+
+            if not out_raw.exists():
+                print("No existe build/assets/raw_files")
+                raise SystemExit(0)
+
+            # 1. Descomprimir LZ10 y desempaquetar NARC
+            for fpath in list(out_raw.rglob("*")):
+                if not fpath.is_file():
+                    continue
+                try:
+                    data = fpath.read_bytes()
+                    if len(data) > 4 and data[0] == 0x10:
+                        try:
+                            dec = ndspy.lz10.decompress(data)
+                            fpath.with_suffix(fpath.suffix + ".dec").write_bytes(dec)
+                            data = dec
+                        except Exception:
+                            pass
+                    if data[:4] == b"NARC":
+                        narc = ndspy.narc.NARC(data)
+                        narc_dir = fpath.parent / f"{fpath.stem}_narc"
+                        narc_dir.mkdir(exist_ok=True)
+                        for idx, subdata in enumerate(narc.files):
+                            ext = ".bin"
+                            if len(subdata) >= 4 and subdata[:4].isalpha():
+                                ext = "." + subdata[:4].decode("ascii", errors="ignore").lower()[::-1]
+                            (narc_dir / f"{idx:04d}{ext}").write_bytes(subdata)
+                except Exception:
+                    pass
+
+            # 2. Extraer texturas 3D (BTX0) a PNG
+            tex_count = 0
+            for path in out_raw.rglob("*"):
+                if not path.is_file():
+                    continue
+                try:
+                    data = path.read_bytes()
+                    if data[:4] == b"BTX0":
+                        btx = ndspy.btx0.BTX0(data)
+                        textures = getattr(btx, "textures", None) or getattr(getattr(btx, "tex0", None), "textures", [])
+                        palettes = getattr(btx, "palettes", None) or getattr(getattr(btx, "tex0", None), "palettes", [])
+                        for t_idx, tex in enumerate(textures):
+                            saved = False
+                            for p_idx, pal in enumerate(palettes):
+                                try:
+                                    img = tex.render(pal)
+                                    img.save(out_tex / f"{path.stem}_t{t_idx}_p{p_idx}.png")
+                                    tex_count += 1
+                                    saved = True
+                                    break
+                                except Exception:
+                                    continue
+                            if not saved:
+                                try:
+                                    img = tex.render(None)
+                                    img.save(out_tex / f"{path.stem}_t{t_idx}_raw.png")
+                                    tex_count += 1
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
+
+            # 3. Extraer sprites 2D (RGCN + RLCN) a PNG
+            spr_count = 0
+            folders = sorted({p.parent for p in out_raw.rglob("*") if p.is_file()})
+            for folder in folders:
+                ncgr_files = []
+                nclr_files = []
+                for f in sorted(folder.iterdir()):
+                    if not f.is_file():
+                        continue
+                    head = f.read_bytes()[:4]
+                    if head == b"RGCN":
+                        ncgr_files.append(f)
+                    elif head == b"RLCN":
+                        nclr_files.append(f)
+                if ncgr_files and nclr_files:
+                    pal_data = nclr_files[0].read_bytes()
+                    pal_rgb = []
+                    pos = pal_data.find(b"TTLP")
+                    if pos != -1 and pos + 16 <= len(pal_data):
+                        raw_pal = pal_data[pos + 16:]
+                        for i in range(0, min(len(raw_pal) - 1, 512), 2):
+                            bgr555 = struct.unpack_from("<H", raw_pal, i)[0]
+                            r = ((bgr555 & 0x1F) * 255) // 31
+                            g = (((bgr555 >> 5) & 0x1F) * 255) // 31
+                            b = (((bgr555 >> 10) & 0x1F) * 255) // 31
+                            pal_rgb.append((r, g, b))
+                    if not pal_rgb:
+                        pal_rgb = [((i * 17) % 256, (i * 31) % 256, (i * 47) % 256) for i in range(16)]
+                    pal_rgb[0] = (0, 0, 0)
+
+                    for gfile in ncgr_files:
+                        try:
+                            gdata = gfile.read_bytes()
+                            ra_pos = gdata.find(b"RAHC")
+                            if ra_pos != -1 and ra_pos + 32 <= len(gdata):
+                                tiles_y, tiles_x = struct.unpack_from("<HH", gdata, ra_pos + 8)
+                                tile_data = gdata[ra_pos + 32:]
+                                if 0 < tiles_x <= 128 and 0 < tiles_y <= 128 and len(tile_data) >= 32:
+                                    img = Image.new("RGB", (tiles_x * 8, tiles_y * 8), (0, 0, 0))
+                                    pixels = img.load()
+                                    t_idx = 0
+                                    for ty in range(tiles_y):
+                                        for tx in range(tiles_x):
+                                            offset = t_idx * 32
+                                            if offset + 32 <= len(tile_data):
+                                                for py in range(8):
+                                                    row_byte_idx = offset + py * 4
+                                                    for px in range(0, 8, 2):
+                                                        b_val = tile_data[row_byte_idx + (px // 2)]
+                                                        c0 = b_val & 0x0F
+                                                        c1 = (b_val >> 4) & 0x0F
+                                                        if c0 != 0:
+                                                            pixels[tx * 8 + px, ty * 8 + py] = pal_rgb[c0 % len(pal_rgb)]
+                                                        if c1 != 0:
+                                                            pixels[tx * 8 + px + 1, ty * 8 + py] = pal_rgb[c1 % len(pal_rgb)]
+                                            t_idx += 1
+                                    img.save(out_spr / f"{folder.name}_{gfile.stem}.png")
+                                    spr_count += 1
+                        except Exception:
+                            pass
+
+            # 4. Copiar archivos candidatos a scripts/texto y extraer cadenas legibles
+            scr_count = 0
+            script_keywords = ("script", "event", "ev", "mes", "msg", "text", "talk", "scenario", "npc")
+            for path in out_raw.rglob("*"):
+                if not path.is_file():
+                    continue
+                rel_path = path.relative_to(out_raw)
+                rel_lower = str(rel_path).lower()
+                if any(k in rel_lower for k in script_keywords) or path.suffix.lower() in (".mes", ".scr", ".ev", ".txt", ".bmg"):
+                    try:
+                        raw_bytes = path.read_bytes()
+                        raw_dest = out_scr / "raw" / rel_path
+                        raw_dest.parent.mkdir(parents=True, exist_ok=True)
+                        raw_dest.write_bytes(raw_bytes)
+
+                        ascii_strs = re.findall(b"[ -~]{4,}", raw_bytes)
+                        txt_lines = [s.decode("ascii", errors="ignore") for s in ascii_strs]
+                        sjis_text = raw_bytes.decode("shift_jis", errors="ignore")
+                        jp_chunks = re.findall(r"[\u3040-\u30ff\u4e00-\u9fff\uff01-\uff5eA-Za-z0-9_.,!?！？。、「」『』]{4,}", sjis_text)
+                        if jp_chunks:
+                            txt_lines.append("--- SHIFT-JIS ---")
+                            txt_lines.extend(jp_chunks)
+                        if txt_lines:
+                            txt_dest = out_scr / "decoded_text" / f"{rel_path}.txt"
+                            txt_dest.parent.mkdir(parents=True, exist_ok=True)
+                            txt_dest.write_text("\n".join(txt_lines), encoding="utf-8")
+                        scr_count += 1
+                    except Exception:
+                        pass
+
+            print(f"Texturas 3D: {tex_count} | Sprites 2D: {spr_count} | Scripts/Textos: {scr_count}")
+            EOF
+          python3 /tmp/extract_rf3.py
+          find build/assets -type f | sort > build/assets/manifest.txt
+          wc -l build/assets/manifest.txt
+
+      - name: Remove ROM & ZIP before packaging
+        if: always()
+        run: rm -rf rom build/extract
+
+      - name: Upload decomp config & disassembly artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf3-decomp-init
+          path: |
+            build/config/
+            build/delinks/
+            build/asm/
+          compression-level: 6
+          if-no-files-found: warn
+
+      - name: Upload extracted assets artifact
+        if: ${{ inputs.extract_assets == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf3-assets-${{ inputs.audio_format }}
+          path: |
+            build/assets/textures_png/
+            build/assets/sprites_png/
+            build/assets/scripts/
+            build/assets/music/
+            build/assets/raw_files/
+            build/assets/manifest.txt
+          compression-level: 6
+          if-no-files-found: warn
